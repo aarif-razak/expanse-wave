@@ -9,8 +9,6 @@ final class TrackingViewModel {
     var isRunning = false
     var handLandmarks: [JointName: CGPoint] = [:]
     var handStatus: String = "No hand"
-
-    // Debug info (populated each frame)
     var debugInfo: DebugInfo = DebugInfo()
 
     private let cameraManager = CameraManager()
@@ -18,8 +16,10 @@ final class TrackingViewModel {
     private nonisolated(unsafe) let coordinator = GestureCoordinator()
     private var feedbackTimer: Timer?
 
-    private var confidenceSum: Float = 0
-    private var confidenceCount: Int = 0
+    #if DEBUG
+    private nonisolated(unsafe) let recorder = GestureRecorder()
+    var isRecording: Bool { recorder.isRecording }
+    #endif
 
     var cameraSession: AVCaptureSession { cameraManager.session }
 
@@ -51,93 +51,89 @@ final class TrackingViewModel {
         let aspectRatio = cameraManager.aspectRatio
 
         guard let result = handTracker.process(sampleBuffer, aspectRatio: aspectRatio) else {
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                handLandmarks = [:]
-                handStatus = "No hand"
-                debugInfo.handShape = "None"
-                debugInfo.openness = nil
-                debugInfo.wristSpeed = nil
-                if feedbackText != nil && feedbackIsComplete {
-                    // Let completed feedback linger
-                } else if feedbackText != nil && !feedbackIsComplete {
-                    feedbackText = nil
-                    confidenceSum = 0
-                    confidenceCount = 0
-                }
-            }
+            handleNoHand(aspectRatio: aspectRatio)
             return
         }
 
         let snapshot = result.snapshot
+        #if DEBUG
+        recorder.record(snapshot)
+        #endif
         let output = coordinator.process(snapshot)
-
-        // Compute confidence from the snapshot's landmarks
-        var frameConf: Float = 0
-        var frameCount: Float = 0
-        for (_, lm) in snapshot.landmarks {
-            frameConf += lm.confidence
-            frameCount += 1
-        }
-        let avgFrameConf = frameCount > 0 ? frameConf / frameCount : 0
-
-        let hasWrist = snapshot.position(of: .wrist) != nil
-        let status = hasWrist ? "Ready" : "Wrist not visible"
-
-        // Build debug info
-        let openness = HandAnalysis.handOpenness(snapshot)
-        let handShape: String
-        if HandAnalysis.isPointingHand(snapshot) {
-            handShape = "Pointing"
-        } else if HandAnalysis.isRelaxedOpenHand(snapshot) {
-            handShape = "Open"
-        } else {
-            let state = HandAnalysis.handState(snapshot)
-            switch state {
-            case .open: handShape = "Open"
-            case .closed: handShape = "Closed"
-            case .indeterminate: handShape = "Indeterminate"
-            }
-        }
-
-        let debugOut = coordinator.debugOutput
+        let avgFrameConf = averageConfidence(snapshot)
+        let status = snapshot.position(of: .wrist) != nil ? "Ready" : "Wrist not visible"
+        let handShape = classifyHandShape(snapshot)
+        var info = coordinator.debugOutput
+        info.handShape = handShape
+        info.openness = HandAnalysis.handOpenness(snapshot)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             handLandmarks = result.rawPositions
             handStatus = status
+            debugInfo = info
+            updateFeedback(output: output, confidence: avgFrameConf)
+        }
+    }
 
-            debugInfo.handShape = handShape
-            debugInfo.openness = openness
-            debugInfo.activeGesture = debugOut.activeGesture
-            debugInfo.gestureCount = debugOut.gestureCount
-            debugInfo.lastResetReason = debugOut.lastResetReason
-            debugInfo.wristSpeed = debugOut.wristSpeed
+    private nonisolated func handleNoHand(aspectRatio: CGFloat) {
+        let noHandSnapshot = HandSnapshot(
+            landmarks: [:],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            aspectRatio: aspectRatio
+        )
+        #if DEBUG
+        recorder.record(noHandSnapshot)
+        #endif
+        let _ = coordinator.process(noHandSnapshot)
 
-            if let event = output.event {
-                confidenceSum += avgFrameConf
-                confidenceCount += 1
-                let gestureConf = confidenceCount > 0 ? confidenceSum / Float(confidenceCount) : avgFrameConf
-                showCommand(event.command.rawValue, confidence: gestureConf)
-                confidenceSum = 0
-                confidenceCount = 0
-            } else if output.progress != nil {
-                confidenceSum += avgFrameConf
-                confidenceCount += 1
-                feedbackText = output.progress?.label
-                feedbackIsComplete = false
-            } else {
-                if !feedbackIsComplete {
-                    confidenceSum = 0
-                    confidenceCount = 0
-                }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            handLandmarks = [:]
+            handStatus = "No hand"
+            debugInfo.handShape = "None"
+            debugInfo.openness = nil
+            debugInfo.wristSpeed = nil
+            if feedbackText != nil && !feedbackIsComplete {
+                feedbackText = nil
             }
         }
     }
 
-    private func showCommand(_ name: String, confidence: Float) {
-        let pct = Int((confidence * 100).rounded())
-        feedbackText = "\(name) (\(pct)%)"
+    private nonisolated func averageConfidence(_ snapshot: HandSnapshot) -> Float {
+        var total: Float = 0
+        var count: Float = 0
+        for (_, lm) in snapshot.landmarks {
+            total += lm.confidence
+            count += 1
+        }
+        return count > 0 ? total / count : 0
+    }
+
+    private nonisolated func classifyHandShape(_ snapshot: HandSnapshot) -> String {
+        if HandAnalysis.isPointingHand(snapshot) { return "Pointing" }
+        if HandAnalysis.isRelaxedOpenHand(snapshot) { return "Open" }
+        switch HandAnalysis.handState(snapshot) {
+        case .open: return "Open"
+        case .closed: return "Closed"
+        case .unknown: return "Indeterminate"
+        }
+    }
+
+    private func updateFeedback(output: GestureCoordinator.Output, confidence: Float) {
+        debugInfo.confidence = confidence
+        if let event = output.event {
+            showCommand(event.command.rawValue)
+        } else if let progress = output.progress {
+            feedbackText = progress.label
+            feedbackIsComplete = false
+        } else if !feedbackIsComplete {
+            feedbackText = nil
+        }
+    }
+
+    private func showCommand(_ name: String) {
+        feedbackText = name
         feedbackIsComplete = true
         feedbackTimer?.invalidate()
         feedbackTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
@@ -145,4 +141,15 @@ final class TrackingViewModel {
             self?.feedbackIsComplete = false
         }
     }
+
+    #if DEBUG
+    func startRecording(gesture: String) {
+        recorder.start(gesture: gesture, aspectRatio: cameraManager.aspectRatio)
+    }
+
+    func stopRecording() {
+        let result = recorder.stop()
+        debugInfo.lastSaveResult = result.path ?? result.error
+    }
+    #endif
 }

@@ -76,11 +76,10 @@ class PreviewNSView: NSView {
             return
         }
 
-        // Convert each Vision point to a capture-device point (flip y only),
-        // then use the preview layer to map to view coordinates
+        // Convert each Vision point to view coordinates via the preview layer
         var converted: [JointName: CGPoint] = [:]
         for (joint, raw) in rawLandmarks {
-            let capturePoint = CGPoint(x: raw.x, y: 1 - raw.y)
+            let capturePoint = CGPoint(x: raw.x, y: raw.y)
             let viewPoint = previewLayer.layerPointConverted(fromCaptureDevicePoint: capturePoint)
             converted[joint] = viewPoint
         }

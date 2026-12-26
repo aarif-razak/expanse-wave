@@ -1,40 +1,31 @@
 import Foundation
 
-struct DebugOutput: Sendable {
-    var activeGesture: String?
-    var gestureCount: Int?
-    var lastResetReason: String?
-    var wristSpeed: CGFloat?
-}
-
-struct DebugInfo: Sendable {
-    var handShape: String = "None"
-    var openness: CGFloat?
-    var wristSpeed: CGFloat?
-    var activeGesture: String?
-    var gestureCount: Int?
-    var lastResetReason: String?
-}
-
+/// Rules 8, 9, 10, 12: coordinates all recognizers.
+///
+/// Swipes are checked first on every frame. Expand, make-smaller, taps and
+/// circles need the hand to stay roughly in place. After any command, ignore
+/// everything for at least 0.8s and until the hand rests or leaves.
 nonisolated final class GestureCoordinator: @unchecked Sendable {
     let openClose = OpenCloseRecognizer()
     let swipe = SwipeRecognizer()
     let tap = TapRecognizer()
     let circle = CircleRecognizer()
 
-    private var allRecognizers: [GestureRecognizing] {
-        [openClose, swipe, tap, circle]
-    }
+    private var recognizers: [GestureRecognizing] { [openClose, swipe, tap, circle] }
 
-    private var activeRecognizer: GestureRecognizing?
+    private let smoother = LandmarkSmoother()
+    private let speedTracker = WristSpeedTracker()
+    private let wristTracker = WristTracker()
+
     private var lastCommandTime: TimeInterval?
     private var cooldownActive = false
-    private var previousSnapshot: HandSnapshot?
     private var lastHandSeenTime: TimeInterval?
-    private var _debugOutput = DebugOutput()
-    private var _lastResetReason: String?
 
-    var debugOutput: DebugOutput { _debugOutput }
+    private var pointingStartTime: TimeInterval?
+    private var pointingConfirmed = false
+    private var lastPointingSeenTime: TimeInterval?
+
+    private(set) var debugOutput = DebugInfo()
 
     struct Output: Sendable {
         let event: GestureEvent?
@@ -42,186 +33,146 @@ nonisolated final class GestureCoordinator: @unchecked Sendable {
     }
 
     func process(_ snapshot: HandSnapshot) -> Output {
-        defer { previousSnapshot = snapshot }
+        let smoothed = smoother.smooth(snapshot)
+        debugOutput.wristSpeed = speedTracker.update(smoothed)
 
-        let hasWrist = snapshot.position(of: .wrist) != nil
-
-        // Compute wrist speed for routing and debug
-        let wristSpeed: CGFloat? = previousSnapshot.flatMap {
-            HandAnalysis.wristSpeed(current: snapshot, previous: $0)
-        }
-        _debugOutput.wristSpeed = wristSpeed
-
-        // Rule 10: dropout tolerance
-        if !hasWrist {
-            if let lastSeen = lastHandSeenTime {
-                let gap = snapshot.timestamp - lastSeen
-                if gap > GestureConfig.dropoutTolerance {
-                    _lastResetReason = "Hand lost (\(String(format: "%.2f", gap))s)"
-                    resetAll(except: nil)
-                    activeRecognizer = nil
-                    lastHandSeenTime = nil
-                }
-            }
-            updateDebugActive()
-            return Output(event: nil, progress: nil)
-        }
-
+        if let result = handleDropout(snapshot) { return result }
         lastHandSeenTime = snapshot.timestamp
 
-        // Cooldown
-        if cooldownActive, let lastTime = lastCommandTime {
-            let elapsed = snapshot.timestamp - lastTime
-            if elapsed < GestureConfig.cooldownDuration {
-                updateDebugActive()
-                return Output(event: nil, progress: nil)
-            }
-            if let speed = wristSpeed, speed > GestureConfig.wristStillMaxSpeed {
-                updateDebugActive()
-                return Output(event: nil, progress: nil)
-            }
-            cooldownActive = false
-        }
+        wristTracker.record(smoothed)
 
-        let wristStill = wristSpeed.map { $0 < GestureConfig.wristStillMaxSpeed } ?? true
-        let wristMovingFast = wristSpeed.map { $0 >= GestureConfig.wristMovingMinSpeed } ?? false
+        if let result = handleCooldown(snapshot) { return result }
+        updatePointingState(smoothed)
 
-        // Rule 8: if a recognizer is active, keep feeding only it
-        if let active = activeRecognizer {
-            let output = active.process(snapshot)
-            if let event = output.event {
-                triggerCooldown(at: event.timestamp)
-                updateDebugActive()
-                return Output(event: event, progress: nil)
-            }
-            if !output.isActive {
-                _lastResetReason = "Gesture timed out"
-                activeRecognizer = nil
-            }
-            updateDebugActive()
-            return Output(event: nil, progress: output.progress)
-        }
-
-        // No recognizer active — route by hand shape
-        let isOpen = HandAnalysis.isRelaxedOpenHand(snapshot)
-        let isPointing = HandAnalysis.isPointingHand(snapshot)
-
-        var candidateOutput: GestureRecognizerOutput?
-        var candidateRecognizer: GestureRecognizing?
-
-        // Swipe: needs open hand. Feed it even when wrist is still so it can
-        // track the hand between strokes. The recognizer itself checks speed.
-        if isOpen && !isPointing {
-            let output = swipe.process(snapshot)
-            if let event = output.event {
-                triggerCooldown(at: event.timestamp)
-                resetAll(except: swipe)
-                updateDebugActive()
-                return Output(event: event, progress: nil)
-            }
-            if output.isActive {
-                candidateOutput = output
-                candidateRecognizer = swipe
-            }
-        }
-
-        // Open/close: needs still wrist, not a pointing hand, and wrist must
-        // not be moving quickly. Don't start open/close if swipe is in progress.
-        // Open/close never becomes the activeRecognizer — its routing conditions
-        // (still wrist) naturally prevent it from receiving frames during a swipe.
-        if wristStill && !wristMovingFast && !isPointing && candidateRecognizer !== swipe {
-            let state = HandAnalysis.handState(snapshot)
-            if state != .indeterminate {
-                let output = openClose.process(snapshot)
-                if let event = output.event {
-                    triggerCooldown(at: event.timestamp)
-                    updateDebugActive()
-                    return Output(event: event, progress: nil)
-                }
-                if output.isActive && candidateRecognizer == nil {
-                    candidateOutput = output
-                    // Don't set candidateRecognizer to openClose — let routing
-                    // decide each frame, so swipe can take over when wrist moves
-                }
-            }
-        }
-
-        // Tap: needs pointing hand
-        if isPointing {
-            let output = tap.process(snapshot)
-            if let event = output.event {
-                triggerCooldown(at: event.timestamp)
-                resetAll(except: tap)
-                updateDebugActive()
-                return Output(event: event, progress: nil)
-            }
-            if output.isActive {
-                candidateOutput = output
-                candidateRecognizer = tap
-            }
-        }
-
-        // Circle: needs pointing hand
-        if isPointing {
-            let output = circle.process(snapshot)
-            if let event = output.event {
-                triggerCooldown(at: event.timestamp)
-                resetAll(except: circle)
-                updateDebugActive()
-                return Output(event: event, progress: nil)
-            }
-            if output.isActive && candidateRecognizer == nil {
-                candidateOutput = output
-                candidateRecognizer = circle
-            }
-        }
-
-        if let recognizer = candidateRecognizer {
-            activeRecognizer = recognizer
-            resetAll(except: recognizer)
-        }
-
-        updateDebugActive()
-        return Output(event: candidateOutput?.event, progress: candidateOutput?.progress)
+        return routeToRecognizers(smoothed)
     }
 
     func reset() {
-        for r in allRecognizers { r.reset() }
-        activeRecognizer = nil
+        for r in recognizers { r.reset() }
+        smoother.reset()
+        speedTracker.reset()
+        wristTracker.reset()
         cooldownActive = false
         lastCommandTime = nil
-        previousSnapshot = nil
         lastHandSeenTime = nil
-        _lastResetReason = nil
-        _debugOutput = DebugOutput()
+        clearPointingState()
+        debugOutput = DebugInfo()
     }
 
-    private func triggerCooldown(at time: TimeInterval) {
-        lastCommandTime = time
-        cooldownActive = true
-        _lastResetReason = "Cooldown"
-        resetAll(except: nil)
-        activeRecognizer = nil
-    }
+    // MARK: - Dropout (rule 10)
 
-    private func resetAll(except keeper: GestureRecognizing?) {
-        for r in allRecognizers where r !== keeper {
-            r.reset()
+    private func handleDropout(_ snapshot: HandSnapshot) -> Output? {
+        guard snapshot.position(of: .wrist) == nil else { return nil }
+        if let lastSeen = lastHandSeenTime,
+           snapshot.timestamp - lastSeen > GestureConfig.dropoutTolerance {
+            debugOutput.lastResetReason = "Hand lost"
+            for r in recognizers { r.reset() }
+            lastHandSeenTime = nil
+            clearPointingState()
         }
+        debugOutput.activeGesture = nil
+        return Output(event: nil, progress: nil)
     }
 
-    private func updateDebugActive() {
-        if let active = activeRecognizer {
-            switch active {
-            case is OpenCloseRecognizer: _debugOutput.activeGesture = "Open/Close"
-            case is SwipeRecognizer: _debugOutput.activeGesture = "Swipe"
-            case is TapRecognizer: _debugOutput.activeGesture = "Tap"
-            case is CircleRecognizer: _debugOutput.activeGesture = "Circle"
-            default: _debugOutput.activeGesture = "Unknown"
+    // MARK: - Cooldown (rule 9)
+
+    private func handleCooldown(_ snapshot: HandSnapshot) -> Output? {
+        guard cooldownActive, let commandTime = lastCommandTime else { return nil }
+        if snapshot.timestamp - commandTime < GestureConfig.cooldownDuration
+            || !wristTracker.isAtRest(wristSpeed: debugOutput.wristSpeed) {
+            debugOutput.activeGesture = nil
+            return Output(event: nil, progress: nil)
+        }
+        cooldownActive = false
+        return nil
+    }
+
+    // MARK: - Pointing (rule 12)
+
+    private func updatePointingState(_ snapshot: HandSnapshot) {
+        let looksLikePointing = HandAnalysis.isPointingHand(snapshot)
+
+        if looksLikePointing {
+            lastPointingSeenTime = snapshot.timestamp
+            if pointingStartTime == nil {
+                pointingStartTime = snapshot.timestamp
             }
-        } else {
-            _debugOutput.activeGesture = nil
+            if !pointingConfirmed,
+               let start = pointingStartTime,
+               snapshot.timestamp - start >= GestureConfig.pointingHoldDuration,
+               !openClose.isHoldingClosed {
+                pointingConfirmed = true
+            }
+        } else if let lastSeen = lastPointingSeenTime,
+                  snapshot.timestamp - lastSeen > GestureConfig.pointingBreakTolerance {
+            clearPointingState()
         }
-        _debugOutput.lastResetReason = _lastResetReason
+    }
+
+    private func clearPointingState() {
+        pointingStartTime = nil
+        pointingConfirmed = false
+        lastPointingSeenTime = nil
+    }
+
+    // MARK: - Routing (rule 8)
+
+    private func routeToRecognizers(_ snapshot: HandSnapshot) -> Output {
+        let handIsOpen = HandAnalysis.isRelaxedOpenHand(snapshot)
+        let travelling = wristTracker.isHandTravelling(snapshot)
+
+        // Swipes: checked first, every frame, open hand only
+        if handIsOpen {
+            let swipeResult = swipe.process(snapshot)
+            if let event = swipeResult.event { return fireCommand(event) }
+        }
+
+        // Open/close: hand roughly in place, not pointing
+        if !travelling, !pointingConfirmed {
+            let openCloseResult = openClose.process(snapshot)
+            if let event = openCloseResult.event { return fireCommand(event) }
+            if openCloseResult.isActive {
+                debugOutput.gestureCount = openCloseResult.progress?.step
+                debugOutput.activeGesture = "Open/Close"
+                return Output(event: nil, progress: openCloseResult.progress)
+            }
+        }
+
+        // Taps and circles: confirmed pointing, hand roughly in place.
+        // Both run every frame. The tap recognizer's circle-area check
+        // prevents taps from firing during circles.
+        if pointingConfirmed, !travelling {
+            let circleResult = circle.process(snapshot)
+            let tapResult = tap.process(snapshot)
+
+            if let event = circleResult.event { return fireCommand(event) }
+            if let event = tapResult.event { return fireCommand(event) }
+
+            if circleResult.isActive {
+                debugOutput.activeGesture = "Circle"
+                return Output(event: nil, progress: circleResult.progress)
+            }
+            if tapResult.isActive {
+                debugOutput.gestureCount = tapResult.progress?.step
+                debugOutput.activeGesture = "Tap"
+                return Output(event: nil, progress: tapResult.progress)
+            }
+        }
+
+        debugOutput.gestureCount = nil
+        debugOutput.activeGesture = nil
+        return Output(event: nil, progress: nil)
+    }
+
+    // MARK: - Command firing (rule 9)
+
+    private func fireCommand(_ event: GestureEvent) -> Output {
+        lastCommandTime = event.timestamp
+        cooldownActive = true
+        debugOutput.lastResetReason = "Cooldown"
+        for r in recognizers { r.reset() }
+        clearPointingState()
+        debugOutput.activeGesture = nil
+        return Output(event: event, progress: nil)
     }
 }

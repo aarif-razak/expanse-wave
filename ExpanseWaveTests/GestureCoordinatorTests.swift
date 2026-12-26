@@ -4,7 +4,7 @@ import Testing
 @testable import ExpanseWave
 
 struct GestureCoordinatorTests {
-    // MARK: - Cooldown
+    // MARK: - Cooldown (rule 9)
 
     @Test func cooldownPreventsImmediateSecondCommand() {
         let coordinator = GestureCoordinator()
@@ -21,7 +21,7 @@ struct GestureCoordinatorTests {
             if output.event != nil { event = output.event }
         }
         guard let expandEvent = event else {
-            #expect(Bool(false), "Expected expand event but got nil")
+            #expect(Bool(false), "Expected expand event")
             return
         }
         #expect(expandEvent.command == .expand)
@@ -46,9 +46,16 @@ struct GestureCoordinatorTests {
 
     @Test func circleDoesNotTriggerTaps() {
         let coordinator = GestureCoordinator()
+
+        // Hold pointing still to satisfy pointing hold duration (0.3s)
+        for i in 0..<12 {
+            _ = coordinator.process(TestHelpers.pointingHand(at: 0.03 * Double(i)))
+        }
+
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 1.5,
+            startTime: 0.4,
+            duration: 1.0,
             steps: 40,
             degrees: 360
         )
@@ -68,17 +75,17 @@ struct GestureCoordinatorTests {
     @Test func tapsDoNotTriggerOpenClose() {
         let coordinator = GestureCoordinator()
 
-        // Simulate taps with pointing hand
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.0, indexTipY: 0.40))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.03, indexTipY: 0.44))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.06, indexTipY: 0.48))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.09, indexTipY: 0.48))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.20, indexTipY: 0.42))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.25, indexTipY: 0.40))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.30, indexTipY: 0.40))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.33, indexTipY: 0.44))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.36, indexTipY: 0.48))
-        let output = coordinator.process(TestHelpers.pointingHand(at: 0.39, indexTipY: 0.48))
+        // Pointing hand tapping should not trigger expand or make-smaller
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.0, indexTipY: 0.60))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.03, indexTipY: 0.64))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.06, indexTipY: 0.68))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.09, indexTipY: 0.68))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.20, indexTipY: 0.62))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.25, indexTipY: 0.60))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.30, indexTipY: 0.60))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.33, indexTipY: 0.64))
+        _ = coordinator.process(TestHelpers.pointingHand(at: 0.36, indexTipY: 0.68))
+        let output = coordinator.process(TestHelpers.pointingHand(at: 0.39, indexTipY: 0.68))
 
         if let event = output.event {
             #expect(event.command != .expand)
@@ -86,7 +93,7 @@ struct GestureCoordinatorTests {
         }
     }
 
-    // MARK: - Relaxed open hand recognition
+    // MARK: - Hand shape recognition
 
     @Test func relaxedOpenHandDetected() {
         let snapshot = TestHelpers.relaxedOpenHand(at: 0)
@@ -98,47 +105,39 @@ struct GestureCoordinatorTests {
         #expect(!HandAnalysis.isRelaxedOpenHand(snapshot))
     }
 
-    // MARK: - Mutual exclusion
-
-    @Test func onlyOneGestureActiveAtATime() {
-        let coordinator = GestureCoordinator()
-
-        // Start an open/close sequence
-        _ = coordinator.process(TestHelpers.fistHand(at: 0))
-        _ = coordinator.process(TestHelpers.openHand(at: 0.03))
-
-        // Mid-gesture, try feeding more data — open/close should own it
-        let output = coordinator.process(TestHelpers.fistHand(at: 0.06))
-        if let progress = output.progress {
-            #expect(progress.command == .expand || progress.command == .makeSmaller)
-        }
+    @Test func fistIsNotRecognizedAsOpenHand() {
+        let snapshot = TestHelpers.fistHand(at: 0)
+        #expect(!HandAnalysis.isRelaxedOpenHand(snapshot))
+        #expect(HandAnalysis.handState(snapshot) == .closed)
     }
 
-    // MARK: - Open/close does not trigger from tapping motion
+    // MARK: - Mutual exclusion (rule 8)
 
-    @Test func openCloseDoesNotTriggerFromPointing() {
-        // Pointing hand (index only) should not trigger expand or make-smaller
+    @Test func swipeDoesNotTriggerOpenClose() {
         let coordinator = GestureCoordinator()
+        let dt = 0.03
 
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.0, indexTipY: 0.40))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.03, indexTipY: 0.44))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.06, indexTipY: 0.40))
-        _ = coordinator.process(TestHelpers.pointingHand(at: 0.09, indexTipY: 0.44))
-
-        var event: GestureEvent?
-        for i in 1...10 {
-            let output = coordinator.process(TestHelpers.pointingHand(at: 0.09 + 0.025 * Double(i), indexTipY: 0.44))
-            if output.event != nil { event = output.event }
+        // Arm: relaxed open hand held still
+        for i in 0..<6 {
+            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: dt * Double(i), wristX: 0.6))
         }
-        #expect(event?.command != .expand)
-        #expect(event?.command != .makeSmaller)
+
+        // Strong swipe left
+        var events: [GestureCommand] = []
+        for i in 0..<10 {
+            let x = 0.6 - 0.04 * Double(i)
+            let output = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.2 + dt * Double(i), wristX: x))
+            if let event = output.event { events.append(event.command) }
+        }
+
+        #expect(!events.contains(.expand))
+        #expect(!events.contains(.makeSmaller))
     }
 
-    // MARK: - No hand produces no event or progress
+    // MARK: - No hand handling
 
     @Test func noHandProducesNothing() {
         let coordinator = GestureCoordinator()
-
         let empty = HandSnapshot(landmarks: [:], timestamp: 0.0, aspectRatio: 16.0 / 9.0)
         let output = coordinator.process(empty)
         #expect(output.event == nil)
@@ -148,24 +147,30 @@ struct GestureCoordinatorTests {
     @Test func handDisappearingResetsState() {
         let coordinator = GestureCoordinator()
 
-        // Start an open/close sequence
         _ = coordinator.process(TestHelpers.fistHand(at: 0))
         _ = coordinator.process(TestHelpers.openHand(at: 0.03))
 
-        // Hand disappears (empty snapshot) for longer than dropout tolerance
+        // Hand disappears for longer than dropout tolerance
         let empty = HandSnapshot(landmarks: [:], timestamp: 0.3, aspectRatio: 16.0 / 9.0)
         let output = coordinator.process(empty)
         #expect(output.event == nil)
         #expect(output.progress == nil)
     }
 
-    // MARK: - Long spiral undoes only once through coordinator
+    // MARK: - Long spiral undoes only once (rule 9)
 
     @Test func longSpiralUndoesOnlyOnceThroughCoordinator() {
         let coordinator = GestureCoordinator()
+
+        // Hold pointing still to satisfy hold duration (0.3s)
+        for i in 0..<12 {
+            _ = coordinator.process(TestHelpers.pointingHand(at: 0.03 * Double(i)))
+        }
+
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 1.8,
+            startTime: 0.4,
+            duration: 1.4,
             steps: 60,
             degrees: 720
         )
@@ -192,7 +197,7 @@ struct GestureCoordinatorTests {
         let empty = HandSnapshot(landmarks: [:], timestamp: dt + 0.1, aspectRatio: 16.0 / 9.0)
         _ = coordinator.process(empty)
 
-        // Hand comes back — continue the gesture: fist -> open -> hold
+        // Hand comes back — continue: fist -> open -> hold
         _ = coordinator.process(TestHelpers.fistHand(at: dt + 0.15))
         _ = coordinator.process(TestHelpers.openHand(at: dt + 0.18))
 
@@ -204,121 +209,148 @@ struct GestureCoordinatorTests {
         #expect(event?.command == .expand)
     }
 
-    // MARK: - Mirroring: right hand and right swipe map to right side
+    // MARK: - First shape is baseline, not a motion (rule 4)
 
-    @Test func rightSwipeMapsToRightSide() {
-        // In the mirrored camera frame, the user's right hand is on the right side (higher x).
-        // A swipe to the user's right means increasing x in the mirrored frame.
-        // This should produce alignRight.
-        let recognizer = SwipeRecognizer()
-        let dt = 0.03
-
-        // Hand starts on the right side of the frame (high x, as a right hand would be)
-        // First swipe right (increasing x)
-        for i in 0..<5 {
-            let x = 0.6 + 0.05 * Double(i)
-            _ = recognizer.process(TestHelpers.relaxedOpenHand(at: dt * Double(i), wristX: x))
-        }
-        _ = recognizer.process(TestHelpers.relaxedOpenHand(at: 0.3, wristX: 0.8))
-
-        // Second swipe right
-        var event: GestureEvent?
-        for i in 0..<5 {
-            let x = 0.65 + 0.05 * Double(i)
-            let output = recognizer.process(TestHelpers.relaxedOpenHand(at: 0.5 + dt * Double(i), wristX: x))
-            if output.event != nil { event = output.event }
-        }
-        #expect(event?.command == .alignRight)
+    @Test func showingOpenHandShowsNoProgress() {
+        let coordinator = GestureCoordinator()
+        let output = coordinator.process(TestHelpers.openHand(at: 0))
+        #expect(output.progress == nil)
     }
 
-    // MARK: - Realistic swipe through coordinator
-
-    @Test func realisticSwipeLeftThroughCoordinator() {
+    @Test func singleOpenCloseCycleDoesNotTrigger() {
         let coordinator = GestureCoordinator()
         let dt = 0.03
 
-        // Start: relaxed open hand held still for a few frames
-        for i in 0..<3 {
-            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: dt * Double(i), wristX: 0.5))
-        }
+        // fist (baseline) -> open (1st motion) -> hold
+        _ = coordinator.process(TestHelpers.fistHand(at: 0))
+        _ = coordinator.process(TestHelpers.openHand(at: dt))
 
-        // First swipe left: hand moves from x=0.5 to x=0.3
-        for i in 0..<5 {
-            let x = 0.5 - 0.05 * Double(i)
-            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.1 + dt * Double(i), wristX: x))
-        }
-
-        // Brief pause after first swipe
-        _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.3, wristX: 0.3))
-
-        // Return stroke right (should be ignored)
-        for i in 0..<3 {
-            let x = 0.3 + 0.05 * Double(i)
-            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.35 + dt * Double(i), wristX: x))
-        }
-
-        // Brief pause
-        _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.5, wristX: 0.45))
-
-        // Second swipe left
         var event: GestureEvent?
-        for i in 0..<5 {
-            let x = 0.45 - 0.05 * Double(i)
-            let output = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.55 + dt * Double(i), wristX: x))
+        for i in 1...10 {
+            let output = coordinator.process(TestHelpers.openHand(at: dt + 0.025 * Double(i)))
             if output.event != nil { event = output.event }
         }
-        #expect(event?.command == .alignLeft)
+        #expect(event == nil)
     }
 
-    @Test func realisticSwipeRightThroughCoordinator() {
+    // MARK: - Still pointing finger does not trigger Monitor
+
+    @Test func stillPointingFingerDoesNotTriggerMonitor() {
         let coordinator = GestureCoordinator()
         let dt = 0.03
 
-        // Start: relaxed open hand held still
-        for i in 0..<3 {
-            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: dt * Double(i), wristX: 0.4))
-        }
-
-        // First swipe right
-        for i in 0..<5 {
-            let x = 0.4 + 0.05 * Double(i)
-            _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.1 + dt * Double(i), wristX: x))
-        }
-
-        // Brief pause
-        _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.3, wristX: 0.6))
-
-        // Second swipe right
-        var event: GestureEvent?
-        for i in 0..<5 {
-            let x = 0.5 + 0.05 * Double(i)
-            let output = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.5 + dt * Double(i), wristX: x))
-            if output.event != nil { event = output.event }
-        }
-        #expect(event?.command == .alignRight)
-    }
-
-    // MARK: - Swipe does not trigger open/close
-
-    @Test func swipeDoesNotTriggerOpenClose() {
-        let coordinator = GestureCoordinator()
-        let dt = 0.03
-
-        // Relaxed open hand with moving wrist should not trigger expand/makeSmaller
         var events: [GestureCommand] = []
-        for i in 0..<5 {
-            let x = 0.5 - 0.05 * Double(i)
-            let output = coordinator.process(TestHelpers.relaxedOpenHand(at: dt * Double(i), wristX: x))
+        for i in 0..<30 {
+            let jitterY = 0.63 + 0.001 * sin(Double(i) * 0.5)
+            let output = coordinator.process(
+                TestHelpers.pointingHand(at: dt * Double(i), indexTipY: jitterY)
+            )
             if let event = output.event { events.append(event.command) }
         }
-        _ = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.3, wristX: 0.3))
-        for i in 0..<5 {
-            let x = 0.4 - 0.05 * Double(i)
-            let output = coordinator.process(TestHelpers.relaxedOpenHand(at: 0.55 + dt * Double(i), wristX: x))
-            if let event = output.event { events.append(event.command) }
+        #expect(!events.contains(.moveToMonitor))
+    }
+
+    @Test func fullCircleDoesNotTriggerMonitor() {
+        let coordinator = GestureCoordinator()
+
+        for i in 0..<12 {
+            _ = coordinator.process(TestHelpers.pointingHand(at: 0.03 * Double(i)))
         }
 
-        #expect(!events.contains(.expand))
-        #expect(!events.contains(.makeSmaller))
+        let snapshots = TestHelpers.circleSequence(
+            radius: 0.05,
+            startTime: 0.4,
+            duration: 1.0,
+            steps: 40,
+            degrees: 360
+        )
+
+        var events: [GestureCommand] = []
+        for snapshot in snapshots {
+            let output = coordinator.process(snapshot)
+            if let event = output.event { events.append(event.command) }
+        }
+        #expect(!events.contains(.moveToMonitor))
+    }
+
+    // MARK: - Two real taps trigger monitor
+
+    @Test func twoRealTapsTriggerMonitor() {
+        let coordinator = GestureCoordinator()
+        let dt = 0.03
+
+        // Warm up with still frames so pointing hold duration (0.3s) is met
+        for i in 0..<12 {
+            _ = coordinator.process(TestHelpers.pointingHand(at: dt * Double(i), indexTipY: 0.60))
+        }
+
+        let t0 = dt * 12
+
+        // First upward tap
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0, indexTipY: 0.60))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt, indexTipY: 0.63))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt * 2, indexTipY: 0.66))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt * 3, indexTipY: 0.69))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt * 4, indexTipY: 0.72))
+        // Tap stops
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt * 5, indexTipY: 0.72))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + dt * 6, indexTipY: 0.72))
+
+        // Drop back down
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + 0.30, indexTipY: 0.64))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + 0.35, indexTipY: 0.60))
+        _ = coordinator.process(TestHelpers.pointingHand(at: t0 + 0.40, indexTipY: 0.60))
+
+        // Second upward tap
+        var event: GestureEvent?
+        let secondTapFrames: [(TimeInterval, CGFloat)] = [
+            (t0 + 0.45, 0.60),
+            (t0 + 0.45 + dt, 0.63),
+            (t0 + 0.45 + dt * 2, 0.66),
+            (t0 + 0.45 + dt * 3, 0.69),
+            (t0 + 0.45 + dt * 4, 0.72),
+            (t0 + 0.45 + dt * 5, 0.72),
+            (t0 + 0.45 + dt * 6, 0.72),
+        ]
+        for (time, tipY) in secondTapFrames {
+            let output = coordinator.process(TestHelpers.pointingHand(at: time, indexTipY: tipY))
+            if output.event != nil { event = output.event }
+        }
+
+        #expect(event?.command == .moveToMonitor)
+    }
+
+    // MARK: - Blurred tips
+
+    @Test func blurredTipHandNeverTriggersMonitor() {
+        let coordinator = GestureCoordinator()
+        let dt = 0.03
+
+        var events: [GestureCommand] = []
+        for i in 0..<30 {
+            let output = coordinator.process(
+                TestHelpers.openHandWithBlurredTips(at: dt * Double(i), wristX: 0.5))
+            if let event = output.event { events.append(event.command) }
+        }
+        #expect(!events.contains(.moveToMonitor))
+    }
+
+    // MARK: - Open/close with minor jitter
+
+    @Test func openCloseWorksWithMinorJitter() {
+        let coordinator = GestureCoordinator()
+        let dt = 0.03
+
+        _ = coordinator.process(TestHelpers.fistHand(at: 0, wristX: 0.500))
+        _ = coordinator.process(TestHelpers.openHand(at: dt, wristX: 0.502))
+        _ = coordinator.process(TestHelpers.fistHand(at: dt * 2, wristX: 0.498))
+        _ = coordinator.process(TestHelpers.openHand(at: dt * 3, wristX: 0.501))
+
+        var event: GestureEvent?
+        for i in 1...10 {
+            let output = coordinator.process(TestHelpers.openHand(at: dt * 3 + 0.025 * Double(i), wristX: 0.500))
+            if output.event != nil { event = output.event }
+        }
+        #expect(event?.command == .expand)
     }
 }

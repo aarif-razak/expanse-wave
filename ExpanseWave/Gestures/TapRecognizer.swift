@@ -1,87 +1,99 @@
 import Foundation
 
+/// Rule 6: Upward taps measured as the index fingertip's height relative to
+/// the wrist, in palm lengths. A tap is a rise of at least 0.25 from its
+/// lowest point in the last 0.3s. The finger must drop by at least 0.12
+/// before the next tap can count. Two taps within 1.2s trigger the command.
+/// If the fingertip's path over the last 0.6s encloses more than 0.12
+/// square palm lengths, it is part of a circle, not a tap.
 nonisolated final class TapRecognizer: GestureRecognizing, @unchecked Sendable {
     private var taps: [TimeInterval] = []
-    private var previousSnapshot: HandSnapshot?
-    private var previousIndexY: CGFloat?
-    private var wasMovingUp = false
+    private var heightHistory: [(height: CGFloat, time: TimeInterval)] = []
+    private var peakSinceLastTap: CGFloat = -.greatestFiniteMagnitude
+    private var needsDrop = false
+    private var pathHistory: [(x: CGFloat, y: CGFloat, time: TimeInterval)] = []
 
     func process(_ snapshot: HandSnapshot) -> GestureRecognizerOutput {
-        defer { previousSnapshot = snapshot }
+        pruneOldTaps(before: snapshot.timestamp - GestureConfig.tapDoubleWindow)
 
-        guard let prev = previousSnapshot else {
-            previousIndexY = normalizedIndexY(snapshot)
-            return GestureRecognizerOutput(event: nil, progress: nil, isActive: false)
-        }
-
-        // Taps require a pointing hand (rule 12: only index extended)
-        guard HandAnalysis.isPointingHand(snapshot) else {
-            reset()
-            return GestureRecognizerOutput(event: nil, progress: nil, isActive: false)
-        }
-
-        guard let indexY = normalizedIndexY(snapshot),
-              let prevY = previousIndexY,
+        guard let wrist = snapshot.position(of: .wrist),
+              let indexTip = snapshot.position(of: .indexTip),
               let palm = snapshot.palmSize(), palm > 0 else {
-            previousIndexY = normalizedIndexY(snapshot)
-            return GestureRecognizerOutput(event: nil, progress: currentProgress(), isActive: !taps.isEmpty)
+            return idleOutput()
         }
 
-        let dt = snapshot.timestamp - prev.timestamp
-        guard dt > 0 else {
-            return GestureRecognizerOutput(event: nil, progress: currentProgress(), isActive: !taps.isEmpty)
-        }
+        let now = snapshot.timestamp
+        let relativeHeight = (indexTip.y - wrist.y) / palm
+        let relativeX = (indexTip.x - wrist.x) / palm
 
-        let dy = (indexY - prevY) / palm
-        let verticalSpeed = abs(dy) / dt
+        pathHistory.append((x: relativeX, y: relativeHeight, time: now))
+        pathHistory.removeAll { now - $0.time > 0.6 }
 
-        // Check horizontal movement — must be mostly vertical
-        let indexX = snapshot.position(of: .indexTip)?.x ?? 0
-        let prevIndexX = prev.position(of: .indexTip)?.x ?? 0
-        let dx = abs(indexX - prevIndexX) / palm
-        let horizontalSpeed = dx / dt
+        heightHistory.append((height: relativeHeight, time: now))
+        heightHistory.removeAll { now - $0.time > GestureConfig.tapRiseLookback }
 
-        // Rule 6: movement must be mostly vertical
-        let isMostlyVertical = verticalSpeed > horizontalSpeed * (1.0 / GestureConfig.tapMaxHorizontalRatio)
+        let lowestInWindow = heightHistory.min(by: { $0.height < $1.height })?.height
+            ?? relativeHeight
 
-        // Upward in screen coords = negative y in Vision coords (y increases upward)
-        let isMovingUp = dy > 0 && verticalSpeed >= GestureConfig.tapMinFlickSpeed && isMostlyVertical
-
-        // Detect upward flick ending (was going up, now stopped or going down)
-        if wasMovingUp && !isMovingUp {
-            taps.append(snapshot.timestamp)
-            pruneOldTaps(before: snapshot.timestamp - GestureConfig.doubleMotionWindow)
-
-            if taps.count >= 2 {
-                let event = GestureEvent(command: .moveToMonitor, timestamp: snapshot.timestamp)
-                reset()
-                return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
+        if needsDrop {
+            if relativeHeight < peakSinceLastTap - GestureConfig.tapMinDrop {
+                needsDrop = false
             }
+            peakSinceLastTap = max(peakSinceLastTap, relativeHeight)
+            return idleOutput()
         }
 
-        wasMovingUp = isMovingUp
-        previousIndexY = indexY
+        let rise = relativeHeight - lowestInWindow
+        guard rise >= GestureConfig.tapMinRise else {
+            return idleOutput()
+        }
 
-        return GestureRecognizerOutput(event: nil, progress: currentProgress(), isActive: !taps.isEmpty)
+        // Rule 6: reject if the recent path encloses enough area to be a circle
+        if enclosedArea() > GestureConfig.tapCircleAreaThreshold {
+            return idleOutput()
+        }
+
+        taps.append(now)
+        needsDrop = true
+        peakSinceLastTap = relativeHeight
+
+        if taps.count >= 2 {
+            let event = GestureEvent(command: .moveToMonitor, timestamp: now)
+            reset()
+            return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
+        }
+
+        return idleOutput()
     }
 
     func reset() {
         taps.removeAll()
-        previousSnapshot = nil
-        previousIndexY = nil
-        wasMovingUp = false
+        heightHistory.removeAll()
+        peakSinceLastTap = -.greatestFiniteMagnitude
+        needsDrop = false
+        pathHistory.removeAll()
     }
 
-    private func normalizedIndexY(_ snapshot: HandSnapshot) -> CGFloat? {
-        snapshot.position(of: .indexTip)?.y
+    // MARK: - Private
+
+    private func enclosedArea() -> CGFloat {
+        guard pathHistory.count >= 3 else { return 0 }
+        var area: CGFloat = 0
+        for i in 0..<pathHistory.count {
+            let next = (i + 1) % pathHistory.count
+            area += pathHistory[i].x * pathHistory[next].y
+            area -= pathHistory[next].x * pathHistory[i].y
+        }
+        return abs(area) / 2
     }
 
     private func pruneOldTaps(before cutoff: TimeInterval) {
         taps.removeAll { $0 < cutoff }
     }
 
-    private func currentProgress() -> GestureProgress? {
-        guard !taps.isEmpty else { return nil }
-        return GestureProgress(command: .moveToMonitor, step: taps.count, total: 2)
+    private func idleOutput() -> GestureRecognizerOutput {
+        let progress: GestureProgress? = taps.isEmpty ? nil :
+            GestureProgress(command: .moveToMonitor, step: taps.count, total: 2)
+        return GestureRecognizerOutput(event: nil, progress: progress, isActive: !taps.isEmpty)
     }
 }

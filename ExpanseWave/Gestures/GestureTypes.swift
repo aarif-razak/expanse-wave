@@ -1,11 +1,11 @@
 import Foundation
 
-enum GestureCommand: String, Sendable {
+enum GestureCommand: String, CaseIterable, Sendable {
     case expand = "Expand"
-    case makeSmaller = "Smaller"
-    case alignLeft = "Left"
-    case alignRight = "Right"
-    case moveToMonitor = "Monitor"
+    case makeSmaller = "Make smaller"
+    case alignLeft = "Align left"
+    case alignRight = "Align right"
+    case moveToMonitor = "Move to monitor"
     case undo = "Undo"
 }
 

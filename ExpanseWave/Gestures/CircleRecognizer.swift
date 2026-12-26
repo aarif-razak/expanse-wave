@@ -1,124 +1,106 @@
 import CoreGraphics
 import Foundation
 
+/// Rule 7: Circle measured relative to the wrist, over 0.5–1.5 seconds.
+/// The path must be ≥0.3 palm lengths wide and tall, turn ≥300° around its
+/// center in one direction, and enclose ≥60% of the fitted oval.
 nonisolated final class CircleRecognizer: GestureRecognizing, @unchecked Sendable {
-    private var points: [CGPoint] = []
-    private var startTime: TimeInterval?
+    private var points: [(x: CGFloat, y: CGFloat, time: TimeInterval)] = []
 
     func process(_ snapshot: HandSnapshot) -> GestureRecognizerOutput {
-        guard HandAnalysis.isPointingHand(snapshot) else {
-            reset()
-            return GestureRecognizerOutput(event: nil, progress: nil, isActive: false)
-        }
-
-        guard let indexTip = snapshot.position(of: .indexTip),
+        guard let wrist = snapshot.position(of: .wrist),
+              let indexTip = snapshot.position(of: .indexTip),
               let palm = snapshot.palmSize(), palm > 0 else {
-            return GestureRecognizerOutput(event: nil, progress: currentProgress(palm: 0), isActive: !points.isEmpty)
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: !points.isEmpty)
         }
 
-        if startTime == nil {
-            startTime = snapshot.timestamp
+        let relX = (indexTip.x - wrist.x) / palm
+        let relY = (indexTip.y - wrist.y) / palm
+        let now = snapshot.timestamp
+
+        points.append((x: relX, y: relY, time: now))
+
+        // Prune points older than max duration
+        let cutoff = now - GestureConfig.circleMaxDuration
+        points.removeAll { $0.time < cutoff }
+
+        guard points.count >= 6 else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
         }
 
-        if snapshot.timestamp - (startTime ?? snapshot.timestamp) > GestureConfig.circleTimeout {
-            reset()
-            return GestureRecognizerOutput(event: nil, progress: nil, isActive: false)
+        let duration = now - points[0].time
+        guard duration >= GestureConfig.circleMinDuration else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
         }
 
-        points.append(indexTip)
+        // Bounding box in palm lengths
+        let xs = points.map(\.x)
+        let ys = points.map(\.y)
+        let minX = xs.min()!, maxX = xs.max()!
+        let minY = ys.min()!, maxY = ys.max()!
+        let width = maxX - minX
+        let height = maxY - minY
 
-        guard points.count >= 4 else {
-            return GestureRecognizerOutput(event: nil, progress: currentProgress(palm: palm), isActive: true)
+        guard width >= GestureConfig.circleMinSize,
+              height >= GestureConfig.circleMinSize else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
         }
 
-        let center = centroid()
+        let centerX = (minX + maxX) / 2
+        let centerY = (minY + maxY) / 2
 
-        // Rule 7: minimum radius — check the current point
-        let radius = hypot(indexTip.x - center.x, indexTip.y - center.y) / palm
-        guard radius >= GestureConfig.circleMinRadius else {
-            return GestureRecognizerOutput(event: nil, progress: currentProgress(palm: palm), isActive: true)
+        // Total swept angle
+        let totalDegrees = abs(sweptAngle(centerX: centerX, centerY: centerY)) * 180 / .pi
+        guard totalDegrees >= GestureConfig.circleMinDegrees else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
         }
 
-        // Reject up-and-down oscillation
-        if isOscillating(center: center) {
-            reset()
-            return GestureRecognizerOutput(event: nil, progress: nil, isActive: false)
+        // Fill ratio: enclosed area vs fitted oval area
+        let enclosedArea = shoelaceArea()
+        let ovalArea = .pi * (width / 2) * (height / 2)
+        guard ovalArea > 0 else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
+        }
+        let fillRatio = enclosedArea / ovalArea
+        guard fillRatio >= GestureConfig.circleMinFillRatio else {
+            return GestureRecognizerOutput(event: nil, progress: nil, isActive: true)
         }
 
-        // Recompute total swept angle from scratch using the fixed centroid
-        let totalDegrees = abs(sweptAngle(center: center)) * 180 / .pi
-
-        if totalDegrees >= GestureConfig.circleMinDegrees {
-            let event = GestureEvent(command: .undo, timestamp: snapshot.timestamp)
-            reset()
-            return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
-        }
-
-        return GestureRecognizerOutput(event: nil, progress: currentProgress(palm: palm), isActive: true)
+        let event = GestureEvent(command: .undo, timestamp: snapshot.timestamp)
+        reset()
+        return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
     }
 
     func reset() {
         points.removeAll()
-        startTime = nil
     }
 
-    private func centroid() -> CGPoint {
-        guard !points.isEmpty else { return .zero }
-        let sumX = points.reduce(0.0) { $0 + $1.x }
-        let sumY = points.reduce(0.0) { $0 + $1.y }
-        return CGPoint(x: sumX / CGFloat(points.count), y: sumY / CGFloat(points.count))
-    }
+    // MARK: - Private
 
-    // Compute total swept angle around center, accumulating signed deltas
-    private func sweptAngle(center: CGPoint) -> CGFloat {
+    private func sweptAngle(centerX: CGFloat, centerY: CGFloat) -> CGFloat {
         guard points.count >= 2 else { return 0 }
         var total: CGFloat = 0
-        var prevAngle = atan2(points[0].y - center.y, points[0].x - center.x)
+        var prevAngle = atan2(points[0].y - centerY, points[0].x - centerX)
 
         for i in 1..<points.count {
-            let angle = atan2(points[i].y - center.y, points[i].x - center.x)
+            let angle = atan2(points[i].y - centerY, points[i].x - centerX)
             var delta = angle - prevAngle
             while delta > .pi { delta -= 2 * .pi }
             while delta < -.pi { delta += 2 * .pi }
-            // Reject large jumps
-            if abs(delta) < GestureConfig.circleMaxAngleJitter * .pi / 180 {
-                total += delta
-            }
+            total += delta
             prevAngle = angle
         }
         return total
     }
 
-    private func isOscillating(center: CGPoint) -> Bool {
-        guard points.count >= 8 else { return false }
-
-        var reversals = 0
-        var lastDelta: CGFloat = 0
-
-        for i in 1..<points.count {
-            let angle = atan2(points[i].y - center.y, points[i].x - center.x)
-            let prev = atan2(points[i-1].y - center.y, points[i-1].x - center.x)
-            var delta = angle - prev
-            while delta > .pi { delta -= 2 * .pi }
-            while delta < -.pi { delta += 2 * .pi }
-
-            if lastDelta != 0 && delta != 0 {
-                if (lastDelta > 0) != (delta > 0) {
-                    reversals += 1
-                }
-            }
-            if delta != 0 { lastDelta = delta }
+    private func shoelaceArea() -> CGFloat {
+        guard points.count >= 3 else { return 0 }
+        var area: CGFloat = 0
+        for i in 0..<points.count {
+            let j = (i + 1) % points.count
+            area += points[i].x * points[j].y
+            area -= points[j].x * points[i].y
         }
-
-        return reversals > points.count / 3
-    }
-
-    private func currentProgress(palm: CGFloat) -> GestureProgress? {
-        guard points.count >= 4 else { return nil }
-        let center = centroid()
-        let degrees = abs(sweptAngle(center: center)) * 180 / .pi
-        guard degrees > 5 else { return nil }
-        let fraction = min(degrees / GestureConfig.circleMinDegrees, 1.0)
-        return GestureProgress(command: .undo, step: Int(fraction * 100), total: 100)
+        return abs(area) / 2
     }
 }

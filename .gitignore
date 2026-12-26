@@ -61,5 +61,9 @@ fastlane/Preview.html
 fastlane/screenshots/**/*.png
 fastlane/test_output
 
+# Spec and recordings (not in git)
+SPEC.md
+Recordings/
+
 # macOS
 .DS_Store

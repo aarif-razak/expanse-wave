@@ -11,7 +11,7 @@ struct CircleRecognizerTests {
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
             startTime: 0,
-            duration: 1.5,
+            duration: 1.0,
             steps: 40,
             degrees: 360,
             clockwise: true
@@ -29,29 +29,10 @@ struct CircleRecognizerTests {
         let recognizer = CircleRecognizer()
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 1.5,
+            duration: 1.0,
             steps: 40,
             degrees: 360,
             clockwise: false
-        )
-
-        var event: GestureEvent?
-        for snapshot in snapshots {
-            let output = recognizer.process(snapshot)
-            if output.event != nil { event = output.event }
-        }
-        #expect(event?.command == .undo)
-    }
-
-    // MARK: - Single circle is enough (exception to do-it-twice rule)
-
-    @Test func singleCircleIsSufficient() {
-        let recognizer = CircleRecognizer()
-        let snapshots = TestHelpers.circleSequence(
-            radius: 0.05,
-            duration: 1.5,
-            steps: 35,
-            degrees: 340
         )
 
         var event: GestureEvent?
@@ -67,11 +48,10 @@ struct CircleRecognizerTests {
     @Test func jitteringStillFingerDoesNotTrigger() {
         let recognizer = CircleRecognizer()
 
-        // Small jitter around a point — radius much smaller than minimum
         for i in 0..<30 {
             let time = 0.05 * Double(i)
             let jitter = 0.002 * sin(Double(i) * 0.5)
-            let snapshot = TestHelpers.pointingHand(at: time, indexTipY: 0.43 + jitter)
+            let snapshot = TestHelpers.pointingHand(at: time, indexTipY: 0.63 + jitter)
             let output = recognizer.process(snapshot)
             #expect(output.event == nil)
         }
@@ -82,26 +62,22 @@ struct CircleRecognizerTests {
     @Test func upAndDownDoesNotTriggerCircle() {
         let recognizer = CircleRecognizer()
 
-        // Simulate repeated up-down motion (no circular path)
         for i in 0..<20 {
             let time = 0.05 * Double(i)
-            let y: CGFloat = (i % 2 == 0) ? 0.40 : 0.48
+            let y: CGFloat = (i % 2 == 0) ? 0.60 : 0.68
             let snapshot = TestHelpers.pointingHand(at: time, indexTipY: y)
             let output = recognizer.process(snapshot)
             #expect(output.event == nil)
         }
     }
 
-    // MARK: - One long spiral undoes only once
+    // MARK: - One long spiral triggers at least once from standalone recognizer
 
-    // The "one long spiral undoes only once" rule is enforced by the coordinator's
-    // cooldown (rule 9), tested in GestureCoordinatorTests. The standalone recognizer
-    // may fire more than once since it has no cooldown.
     @Test func longSpiralTriggersAtLeastOnce() {
         let recognizer = CircleRecognizer()
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 1.8,
+            duration: 1.4,
             steps: 60,
             degrees: 720
         )
@@ -116,15 +92,14 @@ struct CircleRecognizerTests {
         #expect(eventCount >= 1)
     }
 
-    // MARK: - Timeout
+    // MARK: - Too short duration does not trigger
 
-    @Test func circleTimesOutAfterTwoSeconds() {
+    @Test func tooShortCircleDoesNotTrigger() {
         let recognizer = CircleRecognizer()
-        // Very slow circle that takes more than 2 seconds
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 3.0,
-            steps: 40,
+            duration: 0.3,
+            steps: 15,
             degrees: 360
         )
 
@@ -136,23 +111,22 @@ struct CircleRecognizerTests {
         #expect(event == nil)
     }
 
-    // MARK: - Progress
+    // MARK: - Too slow circle times out
 
-    @Test func showsArcProgress() {
+    @Test func tooSlowCircleDoesNotTrigger() {
         let recognizer = CircleRecognizer()
         let snapshots = TestHelpers.circleSequence(
             radius: 0.05,
-            duration: 1.0,
-            steps: 20,
-            degrees: 180
+            duration: 2.0,
+            steps: 40,
+            degrees: 360
         )
 
-        var lastProgress: GestureProgress?
+        var event: GestureEvent?
         for snapshot in snapshots {
             let output = recognizer.process(snapshot)
-            if output.progress != nil { lastProgress = output.progress }
+            if output.event != nil { event = output.event }
         }
-        #expect(lastProgress?.command == .undo)
-        #expect(lastProgress != nil)
+        #expect(event == nil)
     }
 }

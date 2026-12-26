@@ -2,7 +2,9 @@ import SwiftUI
 
 struct ContentView: View {
     @State private var viewModel = TrackingViewModel()
+    #if DEBUG
     @State private var showDebugPanel = false
+    #endif
 
     var body: some View {
         ZStack {
@@ -46,8 +48,30 @@ struct ContentView: View {
                 }
 
                 #if DEBUG
-                if showDebugPanel {
-                    DebugPanelView(info: viewModel.debugInfo)
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button(showDebugPanel ? "Hide Debug" : "Show Debug") {
+                            showDebugPanel.toggle()
+                        }
+                        .font(.caption2)
+                        .padding(4)
+                        .background(.black.opacity(0.5))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 4))
+                        .padding(.trailing, 8)
+                        .padding(.top, 4)
+                    }
+                    if showDebugPanel {
+                        DebugPanelView(info: viewModel.debugInfo) { isRecording, gesture in
+                            if isRecording {
+                                viewModel.startRecording(gesture: gesture)
+                            } else {
+                                viewModel.stopRecording()
+                            }
+                        }
+                    }
+                    Spacer()
                 }
                 #endif
             } else {
@@ -58,11 +82,6 @@ struct ContentView: View {
         .task {
             await viewModel.start()
         }
-        #if DEBUG
-        .onKeyPress("d") {
-            showDebugPanel.toggle()
-            return .handled
-        }
-        #endif
+
     }
 }

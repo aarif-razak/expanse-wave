@@ -1,76 +1,161 @@
 import Foundation
 
+/// Rule 4: Expand and make-smaller recognition.
+///
+/// Expand: at least two opens within 1.5s, finishing open and held ~0.25s.
+/// The first shape seen is the starting point, not a motion.
+/// Open is 1.1 or more, closed is 0.85 or less.
+///
+/// Make smaller: openness falls from ≥1.0 to ≤0.65 within 0.4s,
+/// then stays below 0.95 for 0.6s. If the hand reopens sooner,
+/// it is not make-smaller and may be the start of expand.
 nonisolated final class OpenCloseRecognizer: GestureRecognizing, @unchecked Sendable {
-    private var transitions: [(state: HandAnalysis.HandState, time: TimeInterval)] = []
-    private var lastState: HandAnalysis.HandState = .indeterminate
-    private var holdStartTime: TimeInterval?
-    private var previousSnapshot: HandSnapshot?
+    private var lastState: HandAnalysis.HandState = .unknown
+    private var hasBaseline = false
+    private var openCount = 0
+    private var lastOpenTime: TimeInterval?
+    private var holdOpenStart: TimeInterval?
+
+    private var closeStartOpenness: CGFloat?
+    private var closeStartTime: TimeInterval?
+    private var holdingClosed = false
+    private var holdClosedStart: TimeInterval?
+
+    var isHoldingClosed: Bool { holdingClosed }
 
     func process(_ snapshot: HandSnapshot) -> GestureRecognizerOutput {
-        defer { previousSnapshot = snapshot }
-
-        // Wrist-still routing is handled by GestureCoordinator — no check needed here.
-
+        let openness = HandAnalysis.handOpenness(snapshot)
         let state = HandAnalysis.handState(snapshot)
+        let now = snapshot.timestamp
 
-        if state != .indeterminate && state != lastState {
-            transitions.append((state: state, time: snapshot.timestamp))
-            pruneOldTransitions(before: snapshot.timestamp - GestureConfig.openCloseWindow)
-            lastState = state
-            holdStartTime = snapshot.timestamp
+        if let result = checkMakeSmallerHold(openness: openness, now: now) {
+            return result
         }
 
-        // Rule 4: wait until fingers hold still, then decide
-        // Small epsilon to avoid floating-point boundary misses
-        if let holdStart = holdStartTime,
-           state != .indeterminate,
-           snapshot.timestamp - holdStart >= GestureConfig.holdStillDuration - 0.001 {
-
-            let opens = transitions.filter { $0.state == .open }.count
-            let closes = transitions.filter { $0.state == .closed }.count
-
-            if opens >= 2 && state == .open {
-                let event = GestureEvent(command: .expand, timestamp: snapshot.timestamp)
-                reset()
-                return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
-            }
-            if closes >= 2 && state == .closed {
-                let event = GestureEvent(command: .makeSmaller, timestamp: snapshot.timestamp)
-                reset()
-                return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
-            }
+        if let result = trackExpand(state: state, now: now) {
+            return result
         }
 
-        let progress = currentProgress(state: state)
-        return GestureRecognizerOutput(event: nil, progress: progress, isActive: !transitions.isEmpty)
+        if openCount == 0 {
+            trackMakeSmallerClose(openness: openness, now: now)
+        }
+
+        return GestureRecognizerOutput(event: nil, progress: currentProgress(), isActive: isActive)
     }
 
     func reset() {
-        transitions.removeAll()
-        lastState = .indeterminate
-        holdStartTime = nil
-        previousSnapshot = nil
+        lastState = .unknown
+        hasBaseline = false
+        openCount = 0
+        lastOpenTime = nil
+        holdOpenStart = nil
+        closeStartOpenness = nil
+        closeStartTime = nil
+        holdingClosed = false
+        holdClosedStart = nil
     }
 
-    private func pruneOldTransitions(before cutoff: TimeInterval) {
-        transitions.removeAll { $0.time < cutoff }
-    }
+    // MARK: - Expand
 
-    private func currentProgress(state: HandAnalysis.HandState) -> GestureProgress? {
-        guard !transitions.isEmpty else { return nil }
+    private func trackExpand(state: HandAnalysis.HandState, now: TimeInterval) -> GestureRecognizerOutput? {
+        guard state != .unknown else { return nil }
 
-        let opens = transitions.filter { $0.state == .open }.count
-        let closes = transitions.filter { $0.state == .closed }.count
-
-        if opens >= closes && state == .open {
-            return GestureProgress(command: .expand, step: min(opens, 2), total: 2)
-        } else if closes >= opens && state == .closed {
-            return GestureProgress(command: .makeSmaller, step: min(closes, 2), total: 2)
-        } else if opens > 0 {
-            return GestureProgress(command: .expand, step: min(opens, 2), total: 2)
-        } else if closes > 0 {
-            return GestureProgress(command: .makeSmaller, step: min(closes, 2), total: 2)
+        if state != lastState {
+            if !hasBaseline {
+                hasBaseline = true
+                lastState = state
+                return nil
+            }
+            if state == .open {
+                if let lastOpen = lastOpenTime, now - lastOpen > GestureConfig.expandWindow {
+                    openCount = 0
+                }
+                openCount += 1
+                lastOpenTime = now
+                holdOpenStart = now
+            }
+            lastState = state
         }
+
+        if openCount >= 2, state == .open,
+           let holdStart = holdOpenStart,
+           now - holdStart >= GestureConfig.expandHoldDuration - 0.001 {
+            let event = GestureEvent(command: .expand, timestamp: now)
+            reset()
+            return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
+        }
+
         return nil
+    }
+
+    // MARK: - Make smaller
+
+    private func trackMakeSmallerClose(openness: CGFloat?, now: TimeInterval) {
+        guard !holdingClosed else { return }
+        guard let openness else {
+            closeStartTime = nil
+            closeStartOpenness = nil
+            return
+        }
+
+        if openness >= GestureConfig.makeSmallerOpenFloor {
+            closeStartOpenness = openness
+            closeStartTime = now
+            return
+        }
+
+        guard let startTime = closeStartTime else { return }
+
+        if openness <= GestureConfig.makeSmallerClosedCeiling,
+           now - startTime <= GestureConfig.makeSmallerCloseWindow {
+            holdingClosed = true
+            holdClosedStart = now
+        } else if now - startTime > GestureConfig.makeSmallerCloseWindow {
+            closeStartTime = nil
+            closeStartOpenness = nil
+        }
+    }
+
+    private func checkMakeSmallerHold(openness: CGFloat?, now: TimeInterval) -> GestureRecognizerOutput? {
+        guard holdingClosed, let holdStart = holdClosedStart else { return nil }
+
+        if let openness, openness > GestureConfig.makeSmallerReopenCeiling {
+            holdingClosed = false
+            holdClosedStart = nil
+            closeStartTime = nil
+            closeStartOpenness = nil
+            hasBaseline = true
+            lastState = .open
+            openCount = 2
+            lastOpenTime = now
+            holdOpenStart = now
+            return nil
+        }
+
+        if now - holdStart >= GestureConfig.makeSmallerHoldDuration {
+            let event = GestureEvent(command: .makeSmaller, timestamp: now)
+            reset()
+            return GestureRecognizerOutput(event: event, progress: nil, isActive: false)
+        }
+
+        return GestureRecognizerOutput(
+            event: nil,
+            progress: GestureProgress(command: .makeSmaller, step: 1, total: 1),
+            isActive: true
+        )
+    }
+
+    // MARK: - Progress
+
+    private var isActive: Bool {
+        openCount > 0 || holdingClosed
+    }
+
+    private func currentProgress() -> GestureProgress? {
+        if holdingClosed {
+            return GestureProgress(command: .makeSmaller, step: 1, total: 1)
+        }
+        guard openCount > 0 else { return nil }
+        return GestureProgress(command: .expand, step: min(openCount, 2), total: 2)
     }
 }
